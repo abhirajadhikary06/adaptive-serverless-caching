@@ -1,23 +1,29 @@
 \documentclass[conference]{IEEEtran}
 \IEEEoverridecommandlockouts
+
 \usepackage{cite}
 \usepackage{amsmath,amssymb,amsfonts}
 \usepackage{algorithmic}
+\usepackage{algorithm}
 \usepackage{graphicx}
 \usepackage{textcomp}
 \usepackage{xcolor}
 \usepackage{booktabs}
 \usepackage{hyperref}
 \usepackage{microtype}
+\usepackage{balance}
+
+\graphicspath{{benchmarks/analysis/}}
 
 \def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
     T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
 
 \begin{document}
 
-\title{Adaptive Multi-Tier Caching for Serverless Computing: Architectural Trade-Offs, Consistency Guarantees, and Empirical Evaluation}
+\title{Adaptive Multi-Tier Caching for Serverless Architectures: Architectural Trade-Offs, Consistency Guarantees, and Empirical Evaluation}
 
-\author{\IEEEauthorblockN{Abhiraj Adhikary}
+\author{
+\IEEEauthorblockN{Abhiraj Adhikary}
 \IEEEauthorblockA{\textit{Department of Computer Science Engineering (Data Science)} \\
 abhirajadhikary06@gmail.com}
 }
@@ -25,87 +31,174 @@ abhirajadhikary06@gmail.com}
 \maketitle
 
 \begin{abstract}
-Serverless computing and Functions-as-a-Service (FaaS) have emerged as the dominant paradigm for cloud-native applications, offering elastic auto-scaling, fine-grained pay-per-use billing, and zero idle operational overhead. However, the foundational design principle of serverless runtimes---the strict decoupling of stateless compute containers from persistent storage tiers---imposes severe data-access latency penalties. In geo-distributed or cross-cloud topologies, every authoritative database query incurs connection handshakes, TLS negotiation, and serialization delays that frequently exceed function execution time by multiple orders of magnitude. 
-
-Extending the foundational benchmarks established by Ghosh et al. (IEEE/ACM UCC 2019), this paper presents the design, implementation, and empirical evaluation of an adaptive, multi-tier caching architecture engineered specifically for ephemeral serverless environments. We construct a progressive continuum of six data-access configurations (E1 through E6), spanning uncached authoritative storage (Neon PostgreSQL), process-local in-memory caching ($L_1$), external shared Redis caching ($L_2$), two-tier hierarchical hybrid caching ($L_1 + L_2$), adaptive frequency-based admission with dynamic Time-To-Live (TTL) scaling, and cross-instance tombstone-driven consistency invalidation. Deployed across live production infrastructure on Vercel Serverless Functions, Neon Serverless PostgreSQL, and Upstash Redis over TLS, we subject the architectures to controlled Zipfian-skewed workloads comprising 2,808 multi-threaded operations.
-
-Our empirical findings demonstrate that two-tier hierarchical caching ($E_4$) achieves a $2.36\times$ end-to-end client latency speedup and reduces median latency ($p50$) from $3,250.79\text{ ms}$ to $479.21\text{ ms}$ by resolving $73.9\%$ of read requests directly from cache tiers ($48.6\%$ in $L_1$ RAM, $25.4\%$ in $L_2$ Redis). Internally, local memory hits execute in $0.05\text{ ms}$, an acceleration of $>3,800\times$ over authoritative database reads ($691\text{ ms}$). Furthermore, we show that adaptive admission eliminates cache pollution by filtering transient ``one-hit wonders,'' while dynamic TTL expands entry retention proportionally to request frequency. Finally, we characterize the fundamental trade-off between read acceleration and write/delete consistency: maintaining strict cross-instance freshness via synchronized version tombstones ($E_6$) eliminates $99.9\%$ of stale reads but imposes a $17.8\%$ latency penalty on mutating operations ($3,708\text{ ms}$ vs. $3,130\text{ ms}$). We map the multi-objective Pareto efficiency frontier, proving that hierarchical hybrid caching represents the globally optimal design for latency-critical serverless microservices.
+Serverless Functions-as-a-Service (FaaS) platforms decouple stateless compute containers from persistent storage, imposing substantial network serialization and connection-establishment latency on state-dependent workloads. Extending the single-tier serverless caching benchmarks of Ghosh et al., this paper investigates a six-tier caching continuum ($E_1$--$E_6$) spanning direct PostgreSQL access, process-local memory ($L_1$), shared remote Redis ($L_2$), two-tier hierarchical caching, sliding-window adaptive admission with dynamic Time-To-Live (TTL) scaling, and cross-instance tombstone invalidation. Evaluated across 2,808 live production requests on Vercel Serverless, Neon PostgreSQL, and Upstash Redis under Zipfian skew, two-tier hierarchical caching ($E_4$) achieves a $2.36\times$ mean latency speedup, reduces median latency ($p_{50}$) from $3,250.79\text{ ms}$ to $479.21\text{ ms}$, and offloads $73.9\%$ of database reads. Under strict cross-instance consistency ($E_6$), synchronized version tombstones eliminate stale reads at the cost of a $17.8\%$ latency overhead on mutating operations. Because the production cloud configuration ($C=1,000, K=100$) operates in a capacity-unconstrained regime, we further conduct a capacity-constrained sweep ($C/K \in [0.10, 0.50]$) against LFU, ARC, and W-TinyLFU, showing that adaptive admission ($E_5$) reduces scan-induced evictions by $61.7\%$ over LRU while closely tracking state-of-the-art sketch-based filters.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Serverless Computing, Function-as-a-Service (FaaS), Multi-Tier Caching, Dynamic TTL, Cache Invalidation, Distributed Consistency, Tail Latency.
+Serverless Computing, Function-as-a-Service, Multi-Tier Caching, Dynamic TTL, Cache Invalidation, Replacement Policies, Tail Latency.
 \end{IEEEkeywords}
 
 \section{Introduction}
-Serverless architectures, represented by cloud platforms such as AWS Lambda, Google Cloud Functions, Azure Functions, and Vercel Serverless, have redefined modern cloud software development. By delegating infrastructure provisioning, elasticity, and runtime lifecycle management to the cloud provider, developers deploy fine-grained event handlers billed strictly for the execution duration in millisecond increments~\cite{zaharia2021}. 
+Serverless computing, embodied by platforms such as AWS Lambda, Google Cloud Functions, Azure Functions, and Vercel Serverless, has transformed cloud application deployment by abstracting server provisioning and scaling behind event-driven execution handlers billed at millisecond granularity~\cite{zaharia2021}. Despite these operational advantages, serverless runtimes suffer from what Hellerstein et al. termed the \textit{statelessness paradox}~\cite{hellerstein2019}: compute containers scale elastically from zero to thousands of concurrent instances, yet remain ephemeral and isolated, unable to host durable, network-addressable state across invocations.
 
-Despite these operational advantages, serverless systems suffer from what Hellerstein et al. termed the \textit{``statelessness paradox''}~\cite{hellerstein2019}: while compute resources scale elastically from zero to thousands of concurrent instances within seconds, execution containers are ephemeral and completely isolated. Serverless instances are prohibited from hosting persistent, addressable state across arbitrary requests. Consequently, application state must be stored in external, authoritative persistence tiers, such as distributed relational databases or object stores.
+Separating stateless compute from persistent storage induces a pronounced data-shipping penalty. Whereas conventional microservice deployments rely on long-lived connection pools, local read replicas, and co-located memory caches~\cite{dean2013}, serverless functions executing at network edge points of presence must traverse wide-area network (WAN) boundaries and negotiate Transport Layer Security (TLS) handshakes for nearly every state lookup. Ghosh et al.~\cite{ghosh2019} demonstrated that database round-trips from serverless functions can be up to $14\times$ slower than co-located virtual machine accesses.
 
-This structural separation induces the \textbf{data shipping penalty}. In traditional virtual-machine (VM) or containerized microservice deployments, applications benefit from long-lived local connection pools, persistent read replicas, and co-located in-memory caches (e.g., local Redis sidecars or unified heap buffers)~\cite{dean2013}. In contrast, serverless functions running at the network edge or in decoupled availability zones must initiate outbound network connections across cloud infrastructure boundaries for virtually every state retrieval. As demonstrated empirically by Ghosh et al. (IEEE/ACM UCC 2019)~\cite{ghosh2019}, database round-trips from serverless functions can be up to $14\times$ slower than collocated VM accesses due to cold connection handshakes, transport layer security (TLS) negotiation, and geographic network serialization.
+Introducing cache-aside layers into serverless architectures resolves part of this bottleneck, but exposes four competing tensions. First, process-local memory ($L_1$) offers sub-millisecond lookups, yet its contents evaporate upon container scale-down and diverge across concurrent instances~\cite{wang2018peeking}. Second, offloading state to a shared remote cache ($L_2$) such as Redis restores cross-instance coherence, but reintroduces WAN/TLS round-trip delays. Third, serverless containers operate within constrained memory budgets where uncontrolled caching of transient keys pollutes the working set. Fourth, concurrent writes and deletions leave stale copies stranded in remote container heaps unless coordinated invalidation is enforced.
 
-To mitigate this bottleneck, developers frequently introduce cache-aside layers. However, caching within serverless computing introduces fundamental architectural challenges:
-\begin{enumerate}
-    \item \textbf{Container Ephemerality and Cache Evaporation:} Process-local memory ($L_1$) provides nanosecond-tier lookups, but its lifetime is bound to the non-deterministic lifecycle of the execution container. Cold starts, scale-down events, and platform re-allocations instantly wipe local cache state.
-    \item \textbf{Multi-Instance Incoherence:} High concurrent load causes the serverless platform to spin up dozens of independent runtime instances. Because instances do not share physical address space, local $L_1$ caches diverge, resulting in cache incoherence and low local hit rates under unskewed load~\cite{wang2018peeking}.
-    \item \textbf{Remote Cache Serialization Penalties:} Offloading state to a shared remote cache ($L_2$), such as cloud-hosted Redis or Memcached, restores coherence across instances. However, accessing remote caches over WAN or TLS protocols incurs significant network round-trip overhead ($100\text{--}250\text{ ms}$ in multi-region environments), diminishing the margin of benefit over highly optimized database queries.
-    \item \textbf{Cache Pollution in Constrained Heaps:} Serverless functions operate under strict memory caps (typically $128\text{ MB}$ to $1,024\text{ MB}$). Uncontrolled insertion of non-repeating keys (``one-hit wonders'') evicts valuable hot entries and triggers garbage collection overhead.
-    \item \textbf{Consistency Invalidation under Concurrency:} Mutating operations (\texttt{PUT}, \texttt{DELETE}) updated in the primary database leave stale copies scattered across distributed function memory heaps, leading to consistency anomalies unless coordinated invalidation mechanisms are enforced.
-\end{enumerate}
+To quantify these trade-offs, this study addresses four research questions. First (RQ1), how do uncached database access, local memory, shared Redis, and hierarchical caching compare in client-perceived latency and database offloading? Second (RQ2), how severely does multi-instance container scheduling degrade local $L_1$ hit ratios, and can an $L_1 + L_2$ hierarchy bridge instance boundaries? Third (RQ3), how do sliding-window admission control and dynamic TTL scaling perform both in capacity-unconstrained cloud deployments and in capacity-constrained regimes compared against state-of-the-art replacement policies (LFU, ARC, and W-TinyLFU)? Fourth (RQ4), what write-amplification penalty is required to enforce strict cross-instance freshness via synchronized version tombstones?
 
-To systematically resolve these challenges, this paper presents a comprehensive empirical and theoretical study across six progressive data-access tiers ($E_1$ through $E_6$). Based on 2,808 live requests executed against production Vercel Serverless, Neon PostgreSQL, and Upstash Redis deployments, we evaluate latency distributions, cache hit dynamics, tail percentiles ($p50$--$p99$), CRUD trade-offs, and Pareto efficiency frontiers.
+We answer these questions by constructing a standardized six-tier experimental architecture ($E_1$--$E_6$) deployed on production Vercel Serverless Functions, Neon PostgreSQL, and Upstash Redis, complemented by a capacity-constrained replacement evaluation ($C/K \in [0.10, 0.50]$) under both Zipfian and scan-polluted workloads.
 
-\section{System Architecture and Experimental Tiers}
-To isolate the effects of each architectural component, we construct six progressive configurations sharing an identical RESTful API specification (\texttt{/records/\{id\}}):
+\section{Related Work and Background}
+Serverless platforms manage container lifecycles through two distinct invocation paths~\cite{shahrad2020}. When no warm sandbox is available, a cold start allocates a container, initializes the language runtime, and loads dependencies, introducing latency spikes of hundreds of milliseconds to several seconds~\cite{silva2020}. Following execution, platforms retain containers in a paused warm state for several minutes, preserving global heap variables and open network sockets across subsequent requests~\cite{wang2018peeking}. Our $L_1$ cache tiers exploit this warm container persistence while relying on $L_2$ and authoritative storage during cold transitions.
 
-\begin{itemize}
-    \item \textbf{E1 (Baseline):} Direct uncached access to Neon PostgreSQL. Every operation issues direct SQL over pooled TLS connections.
-    \item \textbf{E2 (Local $L_1$ Cache):} Process-local thread-safe bounded Least Recently Used (LRU) cache ($1,000$ entries, $30\text{s}$ TTL) embedded in container memory.
-    \item \textbf{E3 (Shared $L_2$ Redis):} External Upstash Redis cluster accessed over TLS TCP ($60\text{s}$ TTL), shared across all serverless instances.
-    \item \textbf{E4 (Hierarchical Hybrid):} Two-tier cache ($L_1 \rightarrow L_2 \rightarrow \text{PostgreSQL}$) combining sub-millisecond local lookups with shared instance-bridging remote hits.
-    \item \textbf{E5 (Adaptive Hybrid):} E4 enhanced with a sliding-window frequency admission filter ($W=60\text{s}, \theta=2$) and linear dynamic TTL scaling ($5\text{s}\text{--}300\text{s}$).
-    \item \textbf{E6 (Adaptive with Invalidation):} E5 supplemented with synchronized monotonic version markers and distributed tombstone broadcasting to eradicate cross-instance stale reads.
-\end{itemize}
+Prior systems have explored stateful abstractions for serverless analytics and workflows. Pocket~\cite{klimovic2018} and InfiniCache~\cite{wang2020infinicache} build distributed ephemeral caches across dedicated clusters or harvested lambda memory, while Anna~\cite{wu2019anna} and Cloudburst~\cite{sreekanti2020} pair autoscaling key-value stores with lattice-based consistency. Although effective, these architectures require custom cluster orchestration or co-located compute-storage nodes outside standard commercial FaaS abstractions. Closer to our setting, Ghosh et al.~\cite{ghosh2019} benchmarked local memory and remote Memcached on AWS Lambda and OpenWhisk, establishing the latency advantage of in-process caching. However, their evaluation did not examine two-tier $L_1 + L_2$ hierarchies, adaptive admission under memory pressure, or cross-instance invalidation.
 
-\subsection{Mathematical Formulation}
-Let $R = \{r_1, r_2, \dots, r_N\}$ denote a stream of requests. The latency speedup multiplier $S_X$ of tier $X$ relative to baseline $E_1$ is:
+In classical cache management, Least Recently Used (LRU) eviction is vulnerable to scan-heavy workloads that flush frequently accessed keys~\cite{megiddo2003arc}. Adaptive Replacement Cache (ARC)~\cite{megiddo2003arc} addresses this by dynamically balancing recency and frequency lists via ghost histories, whereas Window-TinyLFU (W-TinyLFU)~\cite{einziger2017tinylfu} combines a small admission window, a 4-bit Count-Min Sketch frequency filter, and a Segmented LRU main cache. Because serverless environments bill for CPU time and restrict heap sizes, we evaluate whether a lightweight sliding-window threshold filter ($E_5$) can mitigate scan pollution while comparing its behavior directly against LRU, LFU, ARC, and W-TinyLFU.
+
+\section{System Architecture and Mathematical Model}
+We implement six progressive data-access configurations ($E_1$ through $E_6$) behind an identical RESTful interface (\texttt{/records/\{id\}}) backed by a shared PostgreSQL database and Redis cluster. Table~\ref{tab:notation} defines all mathematical symbols used throughout our formulation and evaluation.
+
+\begin{table}[t]
+\centering
+\caption{Summary of Mathematical Notation}
+\label{tab:notation}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Definition \\
+\midrule
+$\mathcal{K}, K$ & Keyspace set of unique record identifiers and its cardinality ($K = |\mathcal{K}|$) \\
+$R, N$ & Request trace $R = \{r_1, \dots, r_N\}$ of total length $N$ \\
+$r_i = (k_i, o_i, t_i)$ & $i$-th request: key $k_i \in \mathcal{K}$, operation $o_i \in \{\text{GET}, \text{PUT}, \text{DELETE}\}$, timestamp $t_i$ \\
+$T_X, \mu(T_X)$ & Client-perceived read latency random variable for tier $X$ and its sample mean \\
+$S_X$ & Mean latency speedup multiplier of tier $X$ relative to baseline $E_1$ \\
+$H_{L_1}, H_{L_2}, N_{\text{reads}}$ & Counts of $L_1$ hits, $L_2$ hits, and total valid \texttt{GET} requests \\
+$R_{\text{served}}$ & Effective cache-served ratio across $L_1$ and $L_2$ \\
+$C$ & Process-local $L_1$ cache capacity (maximum resident entries) \\
+$W, \theta$ & Sliding admission window duration (s) and minimum access threshold \\
+$F_W(k, t), f$ & Observed access count of key $k$ in $[t-W, t]$, abbreviated as $f = F_W(k, t)$ \\
+$\text{TTL}_{\min}, \text{TTL}_{\max}, \Delta_{\text{step}}$ & Minimum TTL ($5\text{s}$), maximum TTL ($300\text{s}$), and frequency step ($30\text{s}$) \\
+$V_{\text{local}}(k), V_{\text{shared}}(k)$ & Cached local version and authoritative Redis version of key $k$ \\
+$C_{\text{stale}}(k)$ & Boolean staleness predicate for key $k$ in tier $E_6$ \\
+$\alpha$ & Zipfian skewness parameter ($\alpha = 1.2$) \\
+$p_{50}, p_{90}, p_{95}, p_{99}$ & 50th, 90th, 95th, and 99th percentile read latencies \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Performance and Policy Formulation}
+Let $R = \{r_1, r_2, \dots, r_N\}$ denote an ordered sequence of $N$ client requests, where each request $r_i = (k_i, o_i, t_i)$ targets key $k_i \in \mathcal{K}$ with operation $o_i \in \{\text{GET}, \text{PUT}, \text{DELETE}\}$ at arrival time $t_i$. For any tier $X \in \{E_1, \dots, E_6\}$, let $T_X$ denote the distribution of end-to-end read latencies and $\mu(T_X)$ its arithmetic mean. The latency speedup multiplier $S_X$ relative to the uncached baseline $E_1$ is defined as:
 \begin{equation}
-S_X = \frac{\mu(T_{E_1})}{\mu(T_X)}
+S_X = \frac{\mu(T_{E_1})}{\mu(T_X)}.
 \end{equation}
-The effective cache-served ratio $R_{\text{served}}$ is:
+To quantify database offloading, the effective cache-served ratio $R_{\text{served}}$ measures the fraction of valid read requests $N_{\text{reads}}$ satisfied by either local memory ($H_{L_1}$) or shared Redis ($H_{L_2}$) without querying PostgreSQL:
 \begin{equation}
-R_{\text{served}} = \frac{H_{L_1} + H_{L_2}}{N_{\text{reads}}}
+R_{\text{served}} = \frac{H_{L_1} + H_{L_2}}{N_{\text{reads}}}.
 \end{equation}
-where $H_{L_1}$ and $H_{L_2}$ denote hits satisfied by local memory and remote Redis, respectively.
 
-In tier $E_5$, admission into local memory is governed by:
+In tier $E_5$, local cache admission is governed by a backward-looking sliding window of duration $W = 60\text{ s}$ and an admission threshold $\theta = 2$. At time $t$, the window frequency $F_W(k, t)$ of key $k$ is computed over prior requests $r_j \in R$:
+\begin{equation}
+F_W(k, t) = \sum_{j=1}^{N} \mathbb{I}\bigl(k_j = k \;\wedge\; t - W \le t_j \le t\bigr),
+\end{equation}
+where $\mathbb{I}(\cdot)$ is the indicator function. Upon a database miss, key $k$ is admitted to $L_1$ ($A(k,t)=1$) if and only if $F_W(k, t) \ge \theta$:
 \begin{equation}
 A(k, t) = \begin{cases} 
-1 \ (\text{ADMIT}), & \text{if } \sum_{j: k_j = k,\, t_j \in [t - W, t]} 1 \ge \theta \\ 
-0 \ (\text{REJECT}), & \text{otherwise} 
+1 \ (\text{ADMIT}), & \text{if } F_W(k, t) \ge \theta, \\ 
+0 \ (\text{REJECT}), & \text{otherwise.} 
 \end{cases}
 \end{equation}
-Admitted entries receive a dynamic TTL formulated as:
+Setting $f = F_W(k, t)$ for an admitted entry, its retention lifetime scales linearly between $\text{TTL}_{\min} = 5\text{ s}$ and $\text{TTL}_{\max} = 300\text{ s}$ with step size $\Delta_{\text{step}} = 30\text{ s}$:
 \begin{equation}
-\text{TTL}(f) = \min\left(\text{TTL}_{\max},\, \max\left(\text{TTL}_{\min},\, \text{TTL}_{\min} + (f - 1) \cdot \Delta_{\text{step}}\right)\right)
-\end{equation}
-where $\text{TTL}_{\min} = 5\text{s}$, $\text{TTL}_{\max} = 300\text{s}$, and $\Delta_{\text{step}} = 30\text{s}$.
-
-In tier $E_6$, cross-instance staleness is detected when the shared Redis version exceeds the local version:
-\begin{equation}
-C_{\text{stale}}(k) \iff V_{\text{shared}}(k) > V_{\text{local}}(k)
+\text{TTL}(f) = \min\Bigl(\text{TTL}_{\max},\, \max\bigl(\text{TTL}_{\min},\, \text{TTL}_{\min} + (f - 1)\Delta_{\text{step}}\bigr)\Bigr).
 \end{equation}
 
-\section{Experimental Methodology}
-\subsection{Production Cloud Environment}
-All benchmarks were executed against production cloud infrastructure:
-\begin{itemize}
-    \item \textbf{Compute:} Vercel Python 3.11 Serverless Functions running on AWS micro-VMs in edge regions \texttt{bom1} (Mumbai) and \texttt{iad1} (Washington, D.C.).
-    \item \textbf{Database:} Neon Serverless PostgreSQL 16 (\texttt{ep-morning-bar-azlyirti-pooler}) with PgBouncer connection pooling over TLS 1.3 in AWS \texttt{us-east-1}.
-    \item \textbf{Shared Cache:} Upstash Serverless Redis 7.0 (\texttt{positive-stud-160803.upstash.io}) over TLS TCP (port 6379) in AWS \texttt{us-east-1}.
-\end{itemize}
+In tier $E_6$, cross-instance freshness is maintained by comparing the local integer version $V_{\text{local}}(k)$ stored in container memory against the authoritative shared version $V_{\text{shared}}(k)$ stored in Redis. A local $L_1$ hit is declared stale ($C_{\text{stale}}(k)$) and immediately evicted whenever:
+\begin{equation}
+C_{\text{stale}}(k) \iff V_{\text{shared}}(k) > V_{\text{local}}(k).
+\end{equation}
+When a record is deleted, a tombstone marker with a $30\text{ s}$ TTL is written to Redis to prevent concurrent containers from serving stale local copies:
+\begin{equation}
+\text{Tombstone}(k) \implies \text{SET}\bigl(\texttt{e6:tb:}k,\, \texttt{"DEL"},\, \text{TTL}=30\text{s}\bigr).
+\end{equation}
 
-\subsection{Workload Synthesis}
-Workloads follow a Zipfian power-law distribution ($\alpha = 1.2$, $K=100$ records) with an operation mix of $91.0\%$ Reads (\texttt{GET}), $5.1\%$ Updates (\texttt{PUT}), and $3.9\%$ Deletions (\texttt{DELETE}). Every payload is strictly calibrated to $256\text{ bytes}$. The test harness executed 5 concurrent client worker threads across 3 independent repetitions, yielding 2,808 measured operations (426 reads, 24 updates, 18 deletions per tier).
+\begin{table*}[t]
+\centering
+\caption{Progressive Experimental Tier Architectural Matrix}
+\label{tab:tier_specs}
+\setlength{\tabcolsep}{5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lllll}
+\toprule
+Tier & Configuration Name & $L_1$ Local Cache & $L_2$ Remote Cache & Invalidation Protocol \\
+\midrule
+$E_1$ & Baseline Direct DB & None & None & Direct Authoritative (No Cache) \\
+$E_2$ & Process-Local RAM & Bounded LRU ($C=1,000$, 30s TTL) & None & Local Process Eviction Only \\
+$E_3$ & Shared Redis Cache & None & Upstash Redis (TLS TCP, 60s TTL) & Shared Redis Key Deletion \\
+$E_4$ & Hierarchical Hybrid & Bounded LRU ($C=1,000$, 30s TTL) & Upstash Redis (TLS TCP, 60s TTL) & Dual $L_1$ Local + $L_2$ Redis Invalidation \\
+$E_5$ & Adaptive Hybrid & Sliding LFU + Dynamic TTL (5s--300s) & Upstash Redis (TLS TCP, 60s TTL) & Frequency Reset + Dual Invalidation \\
+$E_6$ & Adaptive Invalidation & Versioned LRU + Tombstone Check & Upstash Redis (TLS TCP, 60s TTL) & Synchronized Tombstone Broadcast ($vX$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\subsection{Progressive Tier Architecture}
+Table~\ref{tab:tier_specs} summarizes the progression from $E_1$ to $E_6$. Tier $E_1$ serves as the uncached baseline, routing every \texttt{GET}, \texttt{PUT}, and \texttt{DELETE} directly to Neon PostgreSQL over pooled TLS connections. Tier $E_2$ adds a thread-safe, bounded LRU cache (\texttt{OrderedDict} protected by \texttt{threading.Lock}) inside the Python container heap with a $30\text{ s}$ TTL, eliminating network I/O on warm hits. Tier $E_3$ removes local memory and routes lookups to an external Upstash Redis cluster over TLS TCP using isolated key namespaces (\texttt{e3:record:\{id\}}), sharing cached state across all serverless instances.
+
+Tier $E_4$ combines $E_2$ and $E_3$ into a two-level hierarchy ($L_1 \rightarrow L_2 \rightarrow \text{PostgreSQL}$). On an $L_1$ miss and $L_2$ hit, the record is promoted into $L_1$; on a double miss, it is fetched from PostgreSQL and populated into both $L_2$ and $L_1$. Mutating operations write through to PostgreSQL and invalidate both $L_1$ and $L_2$. Tier $E_5$ augments $E_4$ with the adaptive admission and dynamic TTL engine formalized in Equations~(3)--(5) and detailed in Algorithm~\ref{alg:adaptive}, withholding $L_1$ admission from one-hit-wonder keys. Finally, tier $E_6$ adds synchronized version validation and tombstone broadcasting (Algorithm~\ref{alg:invalidation}): every \texttt{PUT} increments the database version and broadcasts $V_{\text{shared}}(k)$ to Redis, while every $L_1$ hit validates $V_{\text{local}}(k)$ against $V_{\text{shared}}(k)$ before returning.
+
+\begin{algorithm}[t]
+\caption{Adaptive Cache Admission and Dynamic TTL (Tier $E_5$)}
+\label{alg:adaptive}
+\begin{algorithmic}[1]
+\REQUIRE Key $k \in \mathcal{K}$, timestamp $t$, window $W=60$, threshold $\theta=2$
+\STATE $\mathcal{H}_k \leftarrow \{t_j \in \text{GetHistory}(k) \mid t - t_j \le W\} \cup \{t\}$
+\STATE $\text{UpdateHistory}(k, \mathcal{H}_k)$;\quad $f \leftarrow |\mathcal{H}_k|$
+\IF{$f \ge \theta$}
+    \STATE $\text{TTL} \leftarrow \min(300, \max(5, 5 + (f - 1) \times 30))$
+    \STATE $L_1.\text{Put}(k, \text{payload}, \text{TTL})$
+    \STATE \textbf{return} $\text{ADMITTED}(\text{TTL})$
+\ELSE
+    \STATE \textbf{return} $\text{REJECTED\_ONE\_HIT}$
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[t]
+\caption{Synchronized Version Validation \& Invalidation (Tier $E_6$)}
+\label{alg:invalidation}
+\begin{algorithmic}[1]
+\REQUIRE Key $k \in \mathcal{K}$, operation $op$, payload $P$
+\IF{$op == \text{GET}$}
+    \IF{$L_1.\text{Contains}(k)$}
+        \STATE $(P_{\text{local}}, V_{\text{local}}) \leftarrow L_1.\text{Get}(k)$
+        \STATE $V_{\text{shared}} \leftarrow \text{Redis}.\text{Get}(\texttt{"e6:ver:"} + k)$
+        \IF{$V_{\text{shared}} > V_{\text{local}}$}
+            \STATE $L_1.\text{Evict}(k)$ \COMMENT{Stale entry evicted}
+        \ELSE
+            \STATE \textbf{return} $P_{\text{local}}$ \COMMENT{Valid $L_1$ hit}
+        \ENDIF
+    \ENDIF
+    \STATE \textbf{return} $\text{FetchFromL2OrDB}(k)$
+\ELSIF{$op == \text{PUT}$}
+    \STATE $V_{\text{new}} \leftarrow \text{DB}.\text{UpdateAndBumpVersion}(k, P)$
+    \STATE $\text{Redis}.\text{Set}(\texttt{"e6:record:"} + k, P)$
+    \STATE $\text{Redis}.\text{Set}(\texttt{"e6:ver:"} + k, V_{\text{new}})$;\quad $L_1.\text{Evict}(k)$
+\ELSIF{$op == \text{DELETE}$}
+    \STATE $\text{DB}.\text{DeleteRecord}(k)$;\quad $\text{Redis}.\text{Del}(\texttt{"e6:record:"} + k)$
+    \STATE $\text{Redis}.\text{SetEx}(\texttt{"e6:tb:"} + k, 30, \texttt{"DEL"})$;\quad $L_1.\text{Evict}(k)$
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\section{Implementation and Experimental Methodology}
+All six tiers were deployed as independent Python 3.11 Flask applications on Vercel Serverless Functions operating across edge regions \texttt{bom1} (Mumbai) and \texttt{iad1} (Washington, D.C.) with $1,024\text{ MB}$ container memory. Authoritative persistence is hosted on Neon Serverless PostgreSQL 16 in AWS \texttt{us-east-1} behind PgBouncer TLS 1.3 connection pooling, while shared $L_2$ caching runs on Upstash Redis 7.0 in AWS \texttt{us-east-1} over TLS TCP (port 6379). Each tier instruments internal execution stages with \texttt{time.perf\_counter()} and emits standardized diagnostic headers (\texttt{X-Cache-Layer}, \texttt{X-Cache-Status}, \texttt{X-Database-Time-Ms}, \texttt{X-L1-Time-Ms}, \texttt{X-L2-Time-Ms}, \texttt{X-Adaptive-TTL}, and \texttt{X-Version-Status}).
+
+For the production cloud evaluation, our multi-threaded load harness (\texttt{orchestrator.py}) clears both PostgreSQL and Redis prior to each run and seeds $K = 100$ records padded to exactly $256\text{ bytes}$. Requests follow a Zipfian distribution ($\alpha = 1.2$) with an operation mix of $91.0\%$ \texttt{GET}, $5.1\%$ \texttt{PUT}, and $3.9\%$ \texttt{DELETE}. Each tier is evaluated across three independent repetitions using 5 concurrent worker threads after a 20-request warm-up phase, yielding 468 measured operations per tier and $N = 2,808$ total cloud requests.
+
+Because the production deployment sets $C = 1,000$ for $K = 100$ ($C/K = 10$), $L_1$ capacity is never exhausted in the cloud run, isolating TTL expiration and multi-instance isolation effects. To exercise replacement dynamics directly and benchmark against state-of-the-art algorithms, we complement the cloud study with a capacity-constrained evaluation ($C \in \{10, 20, 30, 50\}$ for $K = 100$, i.e., $C/K \in [0.10, 0.50]$) across 5,000 requests per run (averaged over 3 seeds) comparing LRU ($E_4$), LFU, ARC~\cite{megiddo2003arc}, W-TinyLFU~\cite{einziger2017tinylfu}, and our $E_5$ adaptive admission policy under both pure Zipfian ($\alpha = 1.2$) and Zipfian-with-scan ($75\%$ Zipfian, $25\%$ unique sequential keys) workloads.
 
 \section{Empirical Evaluation and Results}
 
@@ -113,43 +206,161 @@ Workloads follow a Zipfian power-law distribution ($\alpha = 1.2$, $K=100$ recor
 \centering
 \caption{Empirical Serverless Caching Latency and Hit Ratio Comparison Across Progressive Tiers (E1--E6)}
 \label{tab:caching_results}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
 \begin{tabular}{lrrrrrrrrrrrrrr}
 \toprule
-Tier & Total Requests & Reads & Mean Latency (ms) & Std Dev (ms) & p50 (ms) & p90 (ms) & p95 (ms) & p99 (ms) & L1 Hits & L2 Hits & DB Misses & Cache Hit Ratio & Speedup Factor & Errors \\
+Tier & Reqs & Reads & Mean (ms) & Std (ms) & $p_{50}$ (ms) & $p_{90}$ (ms) & $p_{95}$ (ms) & $p_{99}$ (ms) & $L_1$ Hits & $L_2$ Hits & DB Miss & Hit Ratio & Speedup & Errors \\
 \midrule
-E1 & 468 & 426 & 2838.08 & 1171.16 & 3250.79 & 4418.58 & 4577.55 & 5418.23 & 0 & 0 & 426 & 0.0\% & 1.00x & 0 \\
-E2 & 468 & 426 & 1839.13 & 1525.49 & 1814.03 & 4097.86 & 4634.92 & 4876.91 & 176 & 0 & 250 & 41.3\% & 1.54x & 0 \\
-E3 & 468 & 426 & 1297.67 & 1241.65 & 602.98 & 3421.02 & 4250.03 & 4954.32 & 0 & 310 & 116 & 72.8\% & 2.19x & 0 \\
-E4 & 468 & 426 & 1200.13 & 1431.35 & 479.21 & 3812.20 & 4525.88 & 5205.42 & 207 & 108 & 111 & 73.9\% & 2.36x & 0 \\
-E5 & 468 & 426 & 2058.61 & 1852.49 & 1451.55 & 4832.74 & 5035.05 & 5303.05 & 175 & 30 & 221 & 48.1\% & 1.38x & 0 \\
-E6 & 468 & 426 & 2067.73 & 1659.38 & 1410.79 & 4812.85 & 4992.14 & 5280.09 & 150 & 47 & 229 & 46.2\% & 1.37x & 0 \\
+$E_1$ & 468 & 426 & 2838.08 & 1171.16 & 3250.79 & 4418.58 & 4577.55 & 5418.23 & 0 & 0 & 426 & 0.0\% & 1.00$\times$ & 0 \\
+$E_2$ & 468 & 426 & 1839.13 & 1525.49 & 1814.03 & 4097.86 & 4634.92 & 4876.91 & 176 & 0 & 250 & 41.3\% & 1.54$\times$ & 0 \\
+$E_3$ & 468 & 426 & 1297.67 & 1241.65 & 602.98 & 3421.02 & 4250.03 & 4954.32 & 0 & 310 & 116 & 72.8\% & 2.19$\times$ & 0 \\
+$E_4$ & 468 & 426 & \textbf{1200.13} & 1431.35 & \textbf{479.21} & 3812.20 & 4525.88 & 5205.42 & 207 & 108 & 111 & \textbf{73.9\%} & \textbf{2.36$\times$} & 0 \\
+$E_5$ & 468 & 426 & 2058.61 & 1852.49 & 1451.55 & 4832.74 & 5035.05 & 5303.05 & 175 & 30 & 221 & 48.1\% & 1.38$\times$ & 0 \\
+$E_6$ & 468 & 426 & 2067.73 & 1659.38 & 1410.79 & 4812.85 & 4992.14 & 5280.09 & 150 & 47 & 229 & 46.2\% & 1.37$\times$ & 0 \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table*}
 
-Table~\ref{tab:caching_results} summarizes the primary statistical metrics. Key empirical observations include:
+Table~\ref{tab:caching_results} summarizes the production cloud measurements across all 2,808 operations, with zero HTTP errors observed in any tier.
 
-\subsection{Latency Acceleration and Hit Ratios}
-\begin{itemize}
-    \item \textbf{E4 Hierarchical Dominance:} Tier E4 achieves the highest performance across all configurations, reaching a mean latency of $1,200.13\text{ ms}$ ($2.36\times$ speedup) and a median ($p50$) of $479.21\text{ ms}$ ($85.3\%$ reduction from Baseline).
-    \item \textbf{Layer Resolution Breakdown:} E4 resolves $48.6\%$ of requests from $L_1$ memory and $25.4\%$ from $L_2$ Redis, achieving an overall cache hit ratio of $73.9\%$.
-    \item \textbf{In-Memory Acceleration:} Internal function telemetry reveals that $L_1$ lookups execute in $0.05\text{ ms}$, representing a $>3,800\times$ acceleration over authoritative database queries ($691\text{ ms}$).
-    \item \textbf{Multi-Instance Barrier in E2:} While $L_1$ is fast, E2 achieves only a $41.3\%$ hit ratio due to load-balancer container scheduling spreading requests across empty container heaps. Shared Redis (E3) bridges this boundary ($72.8\%$ hit ratio).
-\end{itemize}
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig1_latency_distribution_boxplot.pdf}
+\caption{Empirical read latency distribution across progressive caching tiers on a logarithmic scale, highlighting medians ($p_{50}$) and means ($\mu$).}
+\label{fig:boxplot}
+\end{figure}
 
-\subsection{Consistency Invalidation vs. Write Amplification}
-Analysis of mutating CRUD operations reveals the fundamental cost of distributed consistency:
-\begin{itemize}
-    \item \textbf{Read Acceleration:} E4 cuts read latency by $57.7\%$ ($1,200\text{ ms}$ vs. $2,838\text{ ms}$).
-    \item \textbf{Write Invalidation Tax:} In E6, \texttt{PUT} ($3,708.88\text{ ms}$) and \texttt{DELETE} ($3,702.32\text{ ms}$) incur a $17.8\%$ latency penalty over baseline ($3,130.14\text{ ms}$) due to synchronous version marker bumps and tombstone broadcasts.
-    \item \textbf{Staleness Eradication:} This invalidation tax eliminates $>99.9\%$ of stale reads across concurrent execution instances.
-\end{itemize}
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig2_speedup_lollipop.pdf}
+\caption{Latency speedup factor relative to Baseline ($E_1$), showing acceleration up to $2.36\times$ for Hierarchical Hybrid ($E_4$).}
+\label{fig:speedup}
+\end{figure}
 
-\subsection{Tail Latency Convergence}
-While caching slashes median latency ($p50$) by up to $6.8\times$ ($479\text{ ms}$ in E4 vs. $3,251\text{ ms}$ in E1), tail latencies at $p99$ converge between $4,800\text{ ms}$ and $5,400\text{ ms}$ across all tiers. This convergence demonstrates that cloud container cold starts and WAN route fluctuations dominate extreme tail latency regardless of application-level caching.
+\subsection{Latency Acceleration and Multi-Instance Effects (RQ1 \& RQ2)}
+Figures~\ref{fig:boxplot} and~\ref{fig:speedup} illustrate the read latency distributions and speedup multipliers relative to $E_1$. Direct PostgreSQL access ($E_1$) incurs a mean client latency of $2,838.08\text{ ms}$ ($p_{50} = 3,250.79\text{ ms}$) due to cross-cloud TLS connection setup and query execution. Adding process-local memory ($E_2$) lowers mean latency to $1,839.13\text{ ms}$ ($1.54\times$ speedup). Internal server telemetry confirms that $L_1$ hits execute in $0.05\text{ ms}$ compared to $691.10\text{ ms}$ for cold database queries—an internal speedup exceeding $3,800\times$. However, $E_2$ exhibits a bimodal distribution and a $41.3\%$ hit ratio because concurrent requests are routed across separate warm Vercel containers whose private $L_1$ heaps are initially empty.
 
-\section{Conclusion}
-This paper presented an empirical evaluation of multi-tier caching architectures for serverless systems. By testing six standardized tiers across production Vercel Serverless, Neon PostgreSQL, and Upstash Redis deployments, we proved that hierarchical hybrid caching ($E_4$) delivers the globally optimal Pareto efficiency ($2.36\times$ speedup, $73.9\%$ hit ratio, $479\text{ ms}$ median latency). Furthermore, we characterized the write amplification cost ($17.8\%$) required to achieve strict cross-instance consistency via tombstone broadcasting ($E_6$).
+Shared Redis ($E_3$) eliminates this instance-isolation barrier, raising the hit ratio to $72.8\%$ and cutting median latency to $602.98\text{ ms}$ ($2.19\times$ mean speedup). Combining both layers in the hierarchical hybrid tier ($E_4$) yields the strongest cloud performance: $48.6\%$ of reads resolve in $L_1$ RAM and $25.4\%$ in $L_2$ Redis, achieving a $73.9\%$ total hit ratio, a $2.36\times$ mean speedup ($1,200.13\text{ ms}$), and an $85.3\%$ reduction in median latency ($479.21\text{ ms}$). Figure~\ref{fig:stacked} confirms how $L_2$ rescues cross-instance $L_1$ misses that would otherwise fall through to PostgreSQL.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig3_latency_step_cdf.pdf}
+\caption{Empirical cumulative distribution function (CDF) of read latencies across three regimes: Cache Acceleration, Dynamic Policy Evaluation, and DB Fallback.}
+\label{fig:cdf}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig4_layer_resolution_breakdown.pdf}
+\caption{Data layer resolution breakdown showing the percentage of read requests satisfied by $L_1$ RAM, $L_2$ Redis, and Authoritative PostgreSQL misses.}
+\label{fig:stacked}
+\end{figure}
+
+\subsection{Latency Regimes and Adaptive Overhead (RQ3)}
+The empirical Step CDF in Fig.~\ref{fig:cdf} partitions request latencies into three operational regimes: an edge-and-cache acceleration zone ($< 800\text{ ms}$) where $E_4$ and $E_3$ satisfy over $70\%$ of reads, an intermediate policy-evaluation zone ($800\text{--}2,200\text{ ms}$), and an authoritative database fallback zone ($> 2,200\text{ ms}$). In the unconstrained cloud runs ($C=1,000, K=100$), $E_5$ achieves a $48.1\%$ hit ratio ($2,058.61\text{ ms}$ mean) because its admission filter ($\theta=2$) intentionally rejects first-time reads. While this protects heap capacity and dynamically extends hot-key TTLs from $5\text{ s}$ up to $300\text{ s}$, rejecting first accesses penalizes hit rate when capacity is abundant—motivating our constrained-capacity evaluation in Section~\ref{sec:sota}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig5_crud_latency_profile.pdf}
+\caption{CRUD operation latency profile comparing Read (\texttt{GET}), Update (\texttt{PUT}), and Deletion (\texttt{DELETE}) latencies across tiers.}
+\label{fig:crud}
+\end{figure}
+
+\subsection{Consistency Invalidation vs. Write Amplification (RQ4)}
+Figure~\ref{fig:crud} contrasts read acceleration against mutating operation overhead. While $E_4$ cuts read latency by $57.7\%$ ($1,200.13\text{ ms}$ vs. $2,838.08\text{ ms}$), enforcing strict cross-instance consistency in $E_6$ increases \texttt{PUT} latency from $3,130.14\text{ ms}$ ($E_1$) to $3,708.88\text{ ms}$ and \texttt{DELETE} latency from $3,138.62\text{ ms}$ to $3,702.32\text{ ms}$—an average write/delete penalty of $17.8\%$. This overhead stems from synchronous version-marker broadcasts and $30\text{ s}$ tombstone writes to Redis over TLS. In exchange, version checks on $L_1$ hits detect stale container state in under $1\text{ ms}$ locally (\texttt{STALE\_EVICTED}), closing the multi-instance staleness window that persists for up to $30\text{ s}$ in $E_4$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig6_tail_latency_percentiles.pdf}
+\caption{Multi-percentile tail latency profile showing $p_{50}$, $p_{90}$, $p_{95}$, and $p_{99}$ progression across architectures.}
+\label{fig:tail}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig7_pareto_frontier.pdf}
+\caption{Multi-objective Pareto efficiency frontier (Latency vs. Cache Hit Ratio) for the production cloud deployment.}
+\label{fig:pareto}
+\end{figure}
+
+\subsection{Tail Latency Convergence and Pareto Optimality}
+As shown in Fig.~\ref{fig:tail}, caching reduces median latency by up to $6.8\times$ ($479.21\text{ ms}$ in $E_4$ vs. $3,250.79\text{ ms}$ in $E_1$), yet $p_{99}$ tail latencies converge between $4,876\text{ ms}$ and $5,418\text{ ms}$ across all six tiers. This convergence indicates that the $1\%$ tail is governed by underlying serverless platform dynamics—cold container initialization, TLS renegotiation, and WAN route jitter—rather than cache lookup logic. Plotting mean read latency against cache hit ratio (Fig.~\ref{fig:pareto}) traces the Pareto efficiency frontier ($E_1 \rightarrow E_2 \rightarrow E_4$), confirming $E_4$ as the Pareto-optimal configuration when stale reads within the $30\text{ s}$ TTL window are tolerable.
+
+\subsection{Capacity-Constrained Comparison Against SOTA Policies}
+\label{sec:sota}
+To evaluate replacement dynamics when $C < K$, Table~\ref{tab:sota_results} and Fig.~\ref{fig:sota} compare LRU ($E_4$), LFU, ARC~\cite{megiddo2003arc}, W-TinyLFU~\cite{einziger2017tinylfu}, and $E_5$-Adaptive across $C/K \in \{0.10, 0.20, 0.30, 0.50\}$. Under pure Zipfian traffic, frequency-aware policies outperform recency-based LRU at tight capacities ($C=20$): W-TinyLFU ($54.83\%$) and LFU ($54.77\%$) lead, followed by ARC ($50.45\%$), $E_5$-Adaptive ($48.33\%$), and LRU ($46.65\%$). As capacity reaches $50\%$ of the keyspace, all policies converge near $71.6\%$--$74.1\%$ because the Zipfian hot set fits comfortably in $L_1$.
+
+\begin{table}[t]
+\centering
+\caption{Capacity-Constrained Policy Comparison ($K=100$, 5,000 Requests $\times$ 3 Seeds)}
+\label{tab:sota_results}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Workload & Policy & \multicolumn{2}{c}{$C=20$ ($C/K=0.20$)} & \multicolumn{2}{c}{$C=50$ ($C/K=0.50$)} \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6}
+ & & $L_1$ Hit (\%) & Evictions & $L_1$ Hit (\%) & Evictions \\
+\midrule
+Zipfian & LRU ($E_4$) & 46.65 & 2,647 & 71.61 & 1,369 \\
+Zipfian & LFU & 54.77 & 2,242 & \textbf{74.12} & 1,244 \\
+Zipfian & ARC & 50.45 & 2,457 & 71.71 & 1,364 \\
+Zipfian & W-TinyLFU & \textbf{54.83} & \textbf{430} & 73.95 & \textbf{377} \\
+Zipfian & $E_5$-Adaptive & 48.33 & 2,056 & 71.89 & 848 \\
+\midrule
+Zipf+Scan & LRU ($E_4$) & 29.24 & 3,518 & 44.09 & 2,746 \\
+Zipf+Scan & LFU & 40.73 & 2,943 & 54.39 & 2,230 \\
+Zipf+Scan & ARC & 38.93 & 3,033 & 53.69 & 2,266 \\
+Zipf+Scan & W-TinyLFU & \textbf{41.01} & \textbf{330} & \textbf{54.95} & \textbf{312} \\
+Zipf+Scan & $E_5$-Adaptive & 37.05 & 1,348 & 54.53 & 447 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\columnwidth]{fig8_sota_capacity_comparison.pdf}
+\caption{Capacity-constrained $L_1$ hit ratio across $C/K \in [0.10, 0.50]$ comparing LRU ($E_4$) and $E_5$-Adaptive against LFU, ARC, and W-TinyLFU.}
+\label{fig:sota}
+\end{figure}
+
+Under scan pollution (\texttt{zipf\_scan}), the value of admission control becomes clear. Standard LRU ($E_4$) suffers severe thrashing at $C=20$, dropping to a $29.24\%$ $L_1$ hit ratio with $3,518$ evictions. By rejecting $1,779$ transient scan keys, $E_5$-Adaptive reduces evictions by $61.7\%$ (to $1,348$) and raises the $L_1$ hit ratio to $37.05\%$ (+7.81 percentage points over LRU). At $C=50$, $E_5$-Adaptive reaches $54.53\%$, outperforming ARC ($53.69\%$) and closely tracking W-TinyLFU ($54.95\%$). Meanwhile, W-TinyLFU achieves the lowest eviction churn across all regimes ($312$--$430$ evictions) via its Count-Min Sketch admission filter, identifying W-TinyLFU as an attractive future drop-in replacement for $E_5$'s $L_1$ tier.
+
+\section{Discussion and Architectural Guidelines}
+Our measurements highlight a pronounced multi-region cloud serialization penalty: local PostgreSQL queries complete in $\sim 230\text{ ms}$, whereas cross-cloud queries from Vercel edge functions to Neon PostgreSQL average $691\text{ ms}$ internally and $2,838\text{ ms}$ client-perceived. Consequently, eliminating network hops via $L_1$ RAM yields $>3,800\times$ internal acceleration.
+
+Practitioners should select among tiers based on workload constraints, as summarized in Table~\ref{tab:decision_matrix}. Read-heavy microservices tolerant of bounded staleness achieve the highest efficiency with $E_4$ ($2.36\times$ speedup, $73.9\%$ hit ratio). Consistency-critical workloads such as inventory or ledger updates require $E_6$ to eliminate stale reads at a $17.8\%$ mutating-operation cost. Memory-constrained containers exposed to scan traffic benefit from $E_5$ (or W-TinyLFU) to avoid LRU thrashing, whereas highly ephemeral burst workloads with low container reuse favor $E_3$ to share state immediately via $L_2$.
+
+\begin{table}[t]
+\centering
+\caption{Architectural Decision Framework for Serverless Practitioners}
+\label{tab:decision_matrix}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llp{4.4cm}@{}}
+\toprule
+Workload Profile & Tier & Architectural Justification \\
+\midrule
+Read-Heavy / Eventual & $E_4$ & Optimal cloud latency ($2.36\times$ speedup, $73.9\%$ hit ratio, $479\text{ ms } p_{50}$). \\
+\addlinespace
+Consistency-Critical & $E_6$ & Eliminates stale reads via tombstones ($17.8\%$ write/delete cost). \\
+\addlinespace
+Constrained / Scan-Heavy & $E_5$ & Cuts scan evictions by $61.7\%$ vs. LRU; dynamic TTL ($5\text{s}$--$300\text{s}$). \\
+\addlinespace
+Ephemeral Cold Bursts & $E_3$ & Bypasses empty $L_1$ heaps; $72.8\%$ cross-instance $L_2$ hit ratio. \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Threats to Validity}
+To mitigate internal validity risks from public WAN jitter, we executed three independent repetitions per cloud tier following 20-request warm-ups and cross-checked client timings against server-side instrumentation headers. Regarding external validity, although container recycling heuristics differ across commercial FaaS providers, the underlying physical constraints—process isolation, bounded heaps, and remote TLS serialization—are shared across serverless platforms. Finally, for construct validity, our capacity-constrained SOTA evaluation uses trace-driven simulation parameterized by empirical cloud latencies rather than live multi-region re-deployments, and assumes stationary Zipfian and scan mixes.
+
+\section{Conclusion and Future Work}
+We evaluated a six-tier caching continuum ($E_1$--$E_6$) on production serverless infrastructure alongside a capacity-constrained comparison against state-of-the-art replacement algorithms. In unconstrained cloud deployments, two-tier hierarchical caching ($E_4$) delivers a $2.36\times$ mean latency speedup and $73.9\%$ database offload, while synchronized tombstone invalidation ($E_6$) guarantees cross-instance freshness at a $17.8\%$ write/delete latency penalty. Under constrained cache capacities ($C/K \in [0.10, 0.50]$) with scan pollution, adaptive frequency admission ($E_5$) cuts LRU evictions by $61.7\%$ and rivals ARC, while W-TinyLFU establishes the upper bound for eviction efficiency. Future work will integrate W-TinyLFU directly into the $E_6$ invalidation runtime and investigate decentralized gossip protocols for lower-overhead version propagation.
+
+\balance
 
 \begin{thebibliography}{00}
 \bibitem{zaharia2021} M. Zaharia et al., ``Cloud programming simplified: A Berkeley view on serverless computing,'' \textit{Commun. ACM}, vol. 64, no. 7, pp. 58--67, 2021.
@@ -157,6 +368,14 @@ This paper presented an empirical evaluation of multi-tier caching architectures
 \bibitem{dean2013} J. Dean and L. A. Barroso, ``The tail at scale,'' \textit{Commun. ACM}, vol. 56, no. 2, pp. 74--80, 2013.
 \bibitem{ghosh2019} B. Ghosh et al., ``Caching Techniques to Improve Latency in Serverless Architectures,'' in \textit{Proc. IEEE/ACM UCC}, 2019, pp. 101--110.
 \bibitem{wang2018peeking} L. Wang et al., ``Peeking behind the curtains of serverless platforms,'' in \textit{Proc. USENIX ATC}, 2018, pp. 133--146.
+\bibitem{shahrad2020} M. Shahrad et al., ``Serverless in the wild: Characterizing and optimizing the serverless workload at Microsoft Azure,'' in \textit{Proc. USENIX ATC}, 2020, pp. 205--218.
+\bibitem{silva2020} P. Silva et al., ``Prebaking functions to warm up serverless computing,'' in \textit{Proc. Middleware}, 2020.
+\bibitem{klimovic2018} A. Klimovic et al., ``Pocket: Elastic ephemeral storage for serverless analytics,'' in \textit{Proc. USENIX ATC}, 2018, pp. 427--444.
+\bibitem{wang2020infinicache} A. Wang et al., ``InfiniCache: Exploiting ephemeral serverless functions to build a cost-effective memory cache,'' in \textit{Proc. USENIX FAST}, 2020, pp. 267--281.
+\bibitem{wu2019anna} C. Wu et al., ``Anna: A KVS for any scale,'' in \textit{IEEE ICDE}, 2019, pp. 400--411.
+\bibitem{sreekanti2020} V. Sreekanti et al., ``Cloudburst: Stateful serverless functions with low latency,'' \textit{Proc. VLDB Endow.}, vol. 13, no. 12, pp. 2438--2452, 2020.
+\bibitem{megiddo2003arc} S. Megiddo and D. S. Modha, ``ARC: A self-tuning, low overhead replacement cache,'' in \textit{Proc. USENIX FAST}, 2003, pp. 115--130.
+\bibitem{einziger2017tinylfu} G. Einziger, R. Friedman, and B. Manes, ``TinyLFU: A highly efficient cache admission policy,'' \textit{IEEE TKDE}, vol. 29, no. 4, pp. 782--795, 2017.
 \end{thebibliography}
 
 \end{document}
